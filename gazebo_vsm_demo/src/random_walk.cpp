@@ -3,6 +3,7 @@
 #include <actionlib/client/simple_action_client.h>
 #include <std_srvs/Empty.h>
 
+#include <cmath>
 #include <random>
 
 typedef actionlib::SimpleActionClient<move_base_msgs::MoveBaseAction> MoveBaseClient;

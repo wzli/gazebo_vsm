@@ -17,8 +17,6 @@ catkin_package(
     include
   LIBRARIES
     ${PROJECT_NAME}
-  CATKIN_DEPENDS
-    pugixml-dev
 )
 
 ###########

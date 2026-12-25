@@ -6,8 +6,10 @@
 #include <vsm/zmq_transport.hpp>
 #include <yaml-cpp/yaml.h>
 #include <pugixml.hpp>
+#include <atomic>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 
 namespace gazebo {
@@ -35,6 +37,8 @@ public:
         REQUEST_RESPONSE_MISMATCH,
         REQUEST_RESPONSE_REJECTED,
     };
+
+    ~GazeboVsm();
 
     // init
     void Load(int argc, char** argv);
@@ -105,13 +109,16 @@ private:
 
     // entity sync buffers
     std::unordered_map<std::string, SyncedEntity> _synced_entities;
+    std::mutex _synced_entities_mutex;
     std::unordered_map<uint32_t, EntityRequest> _entity_requests;
     std::mutex _entity_requests_mutex;
     std::vector<std::string> _added_entities;
     std::vector<std::string> _deleted_entities;
     std::vector<std::string> _prev_deleted_entities;
-    uint32_t _entity_request_count;
-    vsm::msecs _prev_msg_ts;
+    uint32_t _entity_request_count = 0;
+    vsm::msecs _prev_msg_ts{0};
+    std::atomic<bool> _running{false};
+    std::thread _mesh_thread;
 };
 
 }  // namespace gazebo

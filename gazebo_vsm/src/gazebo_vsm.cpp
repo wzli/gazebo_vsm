@@ -2,27 +2,63 @@
 #include <gazebo_vsm/bzip2.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <iostream>
 #include <regex>
+#include <stdexcept>
+#include <thread>
 
 // print backtrace on fault
 #ifdef __linux__
 #include <execinfo.h>
 #include <signal.h>
+#include <unistd.h>
 
 static void fault_handler(int sig) {
     void* array[20];
-    size_t size;
-    size = backtrace(array, 20);
-    fprintf(stderr, "Error: signal %d:\n", sig);
+    int size = backtrace(array, 20);
+    const char prefix[] = "Error: signal ";
+    const char suffix[] = ":\n";
+    char buf[64];
+    size_t len = 0;
+    for (size_t i = 0; i < sizeof(prefix) - 1; ++i) {
+        buf[len++] = prefix[i];
+    }
+    unsigned int u = sig < 0 ? static_cast<unsigned int>(-(sig + 1)) + 1u
+                             : static_cast<unsigned int>(sig);
+    char rev[16];
+    size_t rev_len = 0;
+    do {
+        rev[rev_len++] = static_cast<char>('0' + (u % 10));
+        u /= 10;
+    } while (u != 0 && rev_len < sizeof(rev));
+    if (sig < 0) {
+        buf[len++] = '-';
+    }
+    while (rev_len > 0) {
+        buf[len++] = rev[--rev_len];
+    }
+    for (size_t i = 0; i < sizeof(suffix) - 1; ++i) {
+        buf[len++] = suffix[i];
+    }
+    ssize_t ignored = write(STDERR_FILENO, buf, len);
+    (void) ignored;
     backtrace_symbols_fd(array, size, STDERR_FILENO);
-    exit(1);
+    _exit(1);
 }
 #endif
 
 namespace gazebo {
+
+GazeboVsm::~GazeboVsm() {
+    _running = false;
+    if (_mesh_thread.joinable()) {
+        _mesh_thread.join();
+    }
+}
 
 void GazeboVsm::Load(int argc, char** argv) {
 #ifdef __linux__
@@ -163,12 +199,12 @@ void GazeboVsm::initVsm() {
     }
 
     // spawn worker thread to drive the vsm mesh node
-    std::thread mesh_thread([this]() {
-        for (;;) {
-            _mesh_node->getTransport().poll(vsm::msecs(-1));
+    _running = true;
+    _mesh_thread = std::thread([this]() {
+        while (_running) {
+            _mesh_node->getTransport().poll(vsm::msecs(100));
         }
     });
-    mesh_thread.detach();
 }
 
 void GazeboVsm::onWorldCreated(std::string world_name) {
@@ -181,8 +217,11 @@ void GazeboVsm::onWorldCreated(std::string world_name) {
                 "VSM plugin: physics::get_world() fail to return world " + world_name);
     }
     // update model pointers for synced entities in world
-    for (auto& synced_entity : _synced_entities) {
-        synced_entity.second.model = _world->ModelByName(synced_entity.first);
+    {
+        std::lock_guard<std::mutex> synced_entities_lock(_synced_entities_mutex);
+        for (auto& synced_entity : _synced_entities) {
+            synced_entity.second.model = _world->ModelByName(synced_entity.first);
+        }
     }
     _logger->log(vsm::Logger::INFO, vsm::Error(STRERR(WORLD_CREATED)), world_name.c_str());
     // find tracked entity if configured
@@ -207,33 +246,45 @@ void GazeboVsm::onWorldUpdateBegin(const common::UpdateInfo&) {
         // sort added entities list for faster lookup
         std::sort(_added_entities.begin(), _added_entities.end());
         // update syncronized entities with latest vsm updates
-        for (const auto& synced_entity : _synced_entities) {
-            // skip if entity was already deleted
-            if (!synced_entity.second.model || !synced_entity.second.model->GetWorld()) {
-                continue;
-            }
-            // look for entity in vsm egosphere
-            auto vsm_entity = vsm_entities.find(synced_entity.first);
-            // deleted entity if not found in vsm egosphere and not recently added
-            if (vsm_entity == vsm_entities.end()) {
-                if (!std::binary_search(
-                            _added_entities.begin(), _added_entities.end(), synced_entity.first)) {
-                    _world->RemoveModel(synced_entity.second.model);
-                    _logger->log(vsm::Logger::INFO, vsm::Error(STRERR(VSM_ENTITY_DELETED)),
-                            synced_entity.first.c_str());
+        {
+            std::lock_guard<std::mutex> synced_entities_lock(_synced_entities_mutex);
+            for (const auto& synced_entity : _synced_entities) {
+                // skip if entity was already deleted
+                if (!synced_entity.second.model || !synced_entity.second.model->GetWorld()) {
+                    continue;
                 }
-                continue;
-            }
-            // skip sync if entity update was self generated
-            if (!vsm_entity->second.hops) {
-                continue;
-            }
-            // parse message and update model
-            const auto& data = vsm_entity->second.entity.data;
-            auto model_state_sdf = bzip2::decompress(std::string(data.begin(), data.end()));
-            if (parseModelState(_model_state, model_state_sdf.c_str(), model_state_sdf.size())) {
-                synced_entity.second.model->SetState(_model_state);
-                // std::cout << "Parsed:\r\n" << _model_state_sdf->ToString("") << std::endl;
+                // look for entity in vsm egosphere
+                auto vsm_entity = vsm_entities.find(synced_entity.first);
+                // deleted entity if not found in vsm egosphere and not recently added
+                if (vsm_entity == vsm_entities.end()) {
+                    if (!std::binary_search(_added_entities.begin(), _added_entities.end(),
+                                synced_entity.first)) {
+                        _world->RemoveModel(synced_entity.second.model);
+                        _logger->log(vsm::Logger::INFO, vsm::Error(STRERR(VSM_ENTITY_DELETED)),
+                                synced_entity.first.c_str());
+                    }
+                    continue;
+                }
+                // skip sync if entity update was self generated
+                if (!vsm_entity->second.hops) {
+                    continue;
+                }
+                // parse message and update model
+                const auto& data = vsm_entity->second.entity.data;
+                std::string model_state_sdf;
+                try {
+                    model_state_sdf = bzip2::decompress(std::string(data.begin(), data.end()));
+                } catch (const std::exception& e) {
+                    _logger->log(vsm::Logger::WARN, vsm::Error(STRERR(MESSAGE_DECOMPRESS_FAIL)),
+                            synced_entity.first.c_str(), synced_entity.first.size());
+                    std::cout << e.what() << std::endl;
+                    continue;
+                }
+                if (parseModelState(
+                            _model_state, model_state_sdf.c_str(), model_state_sdf.size())) {
+                    synced_entity.second.model->SetState(_model_state);
+                    // std::cout << "Parsed:\r\n" << _model_state_sdf->ToString("") << std::endl;
+                }
             }
         }
         _added_entities.clear();
@@ -241,7 +292,12 @@ void GazeboVsm::onWorldUpdateBegin(const common::UpdateInfo&) {
         // request for full SDF of new entities broadcasted by other nodes
         std::lock_guard<std::mutex> entity_requests_lock(_entity_requests_mutex);
         for (auto req = _entity_requests.begin(); req != _entity_requests.end();) {
-            if (_synced_entities.find(req->second.name) != _synced_entities.end()) {
+            bool entity_exists = false;
+            {
+                std::lock_guard<std::mutex> synced_entities_lock(_synced_entities_mutex);
+                entity_exists = _synced_entities.find(req->second.name) != _synced_entities.end();
+            }
+            if (entity_exists) {
                 // delete request if entity already exist
                 req = _entity_requests.erase(req);
             } else if (!req->second.sdf.empty()) {
@@ -274,37 +330,43 @@ void GazeboVsm::onWorldUpdateEnd() {
     }
     // convert synced entities list to message and broadcast
     std::vector<vsm::EntityT> entity_msgs;
-    entity_msgs.reserve(_synced_entities.size());
-    for (auto synced_entity = _synced_entities.begin(); synced_entity != _synced_entities.end();) {
-        // skip invalid entity
-        if (!synced_entity->second.model) {
-            ++synced_entity;
-            continue;
-        }
-        // delete entities that are zeroed out (but include expiry message in broadcast)
-        if (!synced_entity->second.model->GetWorld()) {
+    {
+        std::lock_guard<std::mutex> synced_entities_lock(_synced_entities_mutex);
+        entity_msgs.reserve(_synced_entities.size());
+        for (auto synced_entity = _synced_entities.begin();
+                synced_entity != _synced_entities.end();) {
+            // skip invalid entity
+            if (!synced_entity->second.model) {
+                ++synced_entity;
+                continue;
+            }
+            // delete entities that are zeroed out (broadcast expiry only for owned entities)
+            if (!synced_entity->second.model->GetWorld()) {
+                if (synced_entity->second.msg.filter != vsm::Filter::ALL) {
+                    entity_msgs.emplace_back(synced_entity->second.msg);
+                    entity_msgs.back().expiry = 0;
+                    getEntityCoords(entity_msgs.back().coordinates, *synced_entity->second.model);
+                }
+                _logger->log(vsm::Logger::INFO, vsm::Error(STRERR(SYNCED_ENTITY_DELETED)),
+                        synced_entity->first.c_str());
+                synced_entity = _synced_entities.erase(synced_entity);
+                continue;
+            }
+            // don't broadcast entity if filter is ALL (to avoid conficts with source)
+            if (synced_entity->second.msg.filter == vsm::Filter::ALL) {
+                ++synced_entity;
+                continue;
+            }
+            // serialize entity message
+            physics::ModelState model_state(synced_entity->second.model);
+            _model_state_sdf->ClearElements();
+            model_state.FillSDF(_model_state_sdf);
+            auto model_sdf_str = bzip2::compress(_model_state_sdf->ToString(""));
             entity_msgs.emplace_back(synced_entity->second.msg);
-            entity_msgs.back().expiry = 0;
+            entity_msgs.back().data.assign(model_sdf_str.begin(), model_sdf_str.end());
             getEntityCoords(entity_msgs.back().coordinates, *synced_entity->second.model);
-            _logger->log(vsm::Logger::INFO, vsm::Error(STRERR(SYNCED_ENTITY_DELETED)),
-                    synced_entity->first.c_str());
-            synced_entity = _synced_entities.erase(synced_entity);
-            continue;
-        }
-        // don't broadcast entity if filter is ALL (to avoid conficts with source)
-        if (synced_entity->second.msg.filter == vsm::Filter::ALL) {
             ++synced_entity;
-            continue;
         }
-        // serialize entity message
-        physics::ModelState model_state(synced_entity->second.model);
-        _model_state_sdf->ClearElements();
-        model_state.FillSDF(_model_state_sdf);
-        auto model_sdf_str = bzip2::compress(_model_state_sdf->ToString(""));
-        entity_msgs.emplace_back(synced_entity->second.msg);
-        entity_msgs.back().data.assign(model_sdf_str.begin(), model_sdf_str.end());
-        getEntityCoords(entity_msgs.back().coordinates, *synced_entity->second.model);
-        ++synced_entity;
     }
     // broadcast new entity updates
     auto msgs = _mesh_node->updateEntities(entity_msgs, true);
@@ -315,10 +377,12 @@ void GazeboVsm::onAddEntity(std::string entity_name) {
     auto remapped_entities = _yaml["remapped_entities"];
     if (remapped_entities) {
         auto remap = yamlField(remapped_entities, entity_name, false);
-        if (!remap.empty()) {
-            boost::dynamic_pointer_cast<physics::Model>(_world->BaseByName(entity_name))
-                    ->SetName(remap);
-            entity_name = remap;
+        if (!remap.empty() && _world) {
+            if (auto model = boost::dynamic_pointer_cast<physics::Model>(
+                        _world->BaseByName(entity_name))) {
+                model->SetName(remap);
+                entity_name = remap;
+            }
         }
     }
     // match tracked entity if configured
@@ -338,10 +402,13 @@ void GazeboVsm::onAddEntity(std::string entity_name) {
             entity_msg.hop_limit = std::stoul(yamlField(synced_entity, "hop_limit"));
             entity_msg.range = std::stof(yamlField(synced_entity, "range"));
             entity_msg.expiry = std::stoul(yamlField(synced_entity, "expiry"));
-            _synced_entities[entity_name] = {_world ? boost::dynamic_pointer_cast<physics::Model>(
-                                                              _world->BaseByName(entity_name))
-                                                    : nullptr,
-                    std::move(entity_msg), synced_entity};
+            auto model = _world ? boost::dynamic_pointer_cast<physics::Model>(
+                                          _world->BaseByName(entity_name))
+                                : nullptr;
+            {
+                std::lock_guard<std::mutex> synced_entities_lock(_synced_entities_mutex);
+                _synced_entities[entity_name] = {model, std::move(entity_msg), synced_entity};
+            }
             _added_entities.push_back(entity_name);
             _logger->log(vsm::Logger::INFO, vsm::Error(STRERR(SYNCED_ENTITY_ADDED)),
                     entity_name.c_str());
@@ -392,18 +459,31 @@ void GazeboVsm::onVsmReqMsg(const void* buffer, size_t len) {
     }
     vsm::NodeInfoT rep;
     msg->UnPackTo(&rep);
-    auto synced_entity = _synced_entities.find(rep.name);
+    std::string sdf_str;
+    {
+        std::lock_guard<std::mutex> synced_entities_lock(_synced_entities_mutex);
+        auto synced_entity = _synced_entities.find(rep.name);
+        if (synced_entity != _synced_entities.end() && synced_entity->second.model &&
+                synced_entity->second.model->GetWorld()) {
+            auto entity_sdf = synced_entity->second.model->GetSDF();
+            if (entity_sdf) {
+                auto sdf_copy = entity_sdf->Clone();
+                if (sdf_copy) {
+                    remove_plugins(sdf_copy);
+                    sdf_str = sdf_copy->ToString("");
+                }
+            }
+        }
+    }
     // reject request for non-existing entity
-    if (synced_entity == _synced_entities.end() || !synced_entity->second.model ||
-            !synced_entity->second.model->GetWorld()) {
+    if (sdf_str.empty()) {
         rep.name.clear();
-        _logger->log(vsm::Logger::WARN, vsm::Error(STRERR(REQUEST_NONEXISTING_ENTITY)), msg, len);
+        _logger->log(vsm::Logger::WARN, vsm::Error(STRERR(REQUEST_NONEXISTING_ENTITY)),
+                msg->name() ? msg->name()->c_str() : "");
         sendMsg(std::move(rep), "rep");
         return;
     }
-    auto entity_sdf = synced_entity->second.model->GetSDF();
-    remove_plugins(entity_sdf);
-    auto data = bzip2::compress(entity_sdf->ToString(""));
+    auto data = bzip2::compress(sdf_str);
     const int chunks = data.size() / 1024 + ((data.size() % 1024) > 0);
     rep.coordinates = {0, static_cast<float>(chunks)};
     auto chunk_end = data.begin() + std::min<int>(data.size(), 1024);
@@ -414,7 +494,7 @@ void GazeboVsm::onVsmReqMsg(const void* buffer, size_t len) {
         ++rep.coordinates[0];
     }
     _logger->log(vsm::Logger::INFO, vsm::Error(STRERR(REQUEST_RESPONSE_SENT), msg->sequence()),
-            msg->name()->c_str());
+            msg->name() ? msg->name()->c_str() : "");
 }
 
 void GazeboVsm::onVsmRepMsg(const void* buffer, size_t len) {
@@ -424,21 +504,43 @@ void GazeboVsm::onVsmRepMsg(const void* buffer, size_t len) {
     }
     std::lock_guard<std::mutex> entity_requests_lock(_entity_requests_mutex);
     auto entity_request = _entity_requests.find(msg->sequence());
-    if (entity_request == _entity_requests.end() ||
+    if (entity_request == _entity_requests.end() || !msg->address() ||
             entity_request->second.source != msg->address()->c_str()) {
         _logger->log(vsm::Logger::WARN,
                 vsm::Error(STRERR(REQUEST_RESPONSE_MISMATCH), msg->sequence()), msg, len);
         return;
     }
-    if (!msg->coordinates() || msg->coordinates()->size() != 2 ||
-            msg->coordinates()->Get(0) >= msg->coordinates()->Get(1) || !msg->name()) {
+    if (!msg->coordinates() || msg->coordinates()->size() != 2 || !msg->name()) {
+        _logger->log(vsm::Logger::WARN,
+                vsm::Error(STRERR(REQUEST_RESPONSE_REJECTED), msg->sequence()), msg, len);
+        return;
+    }
+    const float raw_idx = msg->coordinates()->Get(0);
+    const float raw_total = msg->coordinates()->Get(1);
+    constexpr size_t kMaxChunks = 16384;
+    if (!std::isfinite(raw_idx) || !std::isfinite(raw_total) || std::floor(raw_idx) != raw_idx ||
+            std::floor(raw_total) != raw_total || raw_idx < 0.0f || raw_total < 1.0f ||
+            raw_total > static_cast<float>(kMaxChunks)) {
+        _logger->log(vsm::Logger::WARN,
+                vsm::Error(STRERR(REQUEST_RESPONSE_REJECTED), msg->sequence()), msg, len);
+        return;
+    }
+    const size_t chunk_idx = static_cast<size_t>(raw_idx);
+    const size_t chunk_count = static_cast<size_t>(raw_total);
+    if (chunk_idx >= chunk_count) {
         _logger->log(vsm::Logger::WARN,
                 vsm::Error(STRERR(REQUEST_RESPONSE_REJECTED), msg->sequence()), msg, len);
         return;
     }
     auto& chunks = entity_request->second.chunks;
-    chunks.resize(msg->coordinates()->Get(1));
-    chunks[msg->coordinates()->Get(0)] = msg->name()->str();
+    if (chunks.empty()) {
+        chunks.resize(chunk_count);
+    } else if (chunks.size() != chunk_count) {
+        _logger->log(vsm::Logger::WARN,
+                vsm::Error(STRERR(REQUEST_RESPONSE_REJECTED), msg->sequence()), msg, len);
+        return;
+    }
+    chunks[chunk_idx] = msg->name()->str();
     if (std::find(chunks.begin(), chunks.end(), std::string()) == chunks.end()) {
         std::string data;
         for (const auto& chunk : chunks) {
@@ -476,13 +578,16 @@ int GazeboVsm::sendMsg(vsm::NodeInfoT msg, const char* topic) {
 }
 
 const vsm::NodeInfo* GazeboVsm::parseMsg(const void* buffer, size_t len) const {
-    auto msg = flatbuffers::GetRoot<vsm::NodeInfo>(buffer);
-    flatbuffers::Verifier verifier(static_cast<const uint8_t*>(buffer), len);
-    if (!msg->Verify(verifier)) {
+    if (!buffer) {
         _logger->log(vsm::Logger::WARN, vsm::Error(STRERR(MESSAGE_VERIFY_FAIL)), buffer, len);
         return nullptr;
     }
-    return msg;
+    flatbuffers::Verifier verifier(static_cast<const uint8_t*>(buffer), len);
+    if (!verifier.VerifyBuffer<vsm::NodeInfo>(nullptr)) {
+        _logger->log(vsm::Logger::WARN, vsm::Error(STRERR(MESSAGE_VERIFY_FAIL)), buffer, len);
+        return nullptr;
+    }
+    return flatbuffers::GetRoot<vsm::NodeInfo>(buffer);
 }
 
 bool GazeboVsm::parseModelState(physics::ModelState& model_state, const void* data, size_t len) {
@@ -501,26 +606,38 @@ bool GazeboVsm::parseModelState(physics::ModelState& model_state, const void* da
 }
 
 void GazeboVsm::parseSdf(const pugi::xml_node& node, sdf::ElementPtr sdf) {
+    if (!sdf) {
+        return;
+    }
     if (*node.child_value()) {
         sdf->Set(node.child_value());
     }
     for (const auto& attr : node.attributes()) {
-        sdf->GetAttribute(attr.name())->Set(attr.value());
+        if (auto attr_ptr = sdf->GetAttribute(attr.name())) {
+            attr_ptr->Set(attr.value());
+        }
     }
     for (const auto& elem : node.children()) {
         if (*elem.name()) {
-            parseSdf(elem, sdf->AddElement(elem.name()));
+            if (auto child_sdf = sdf->AddElement(elem.name())) {
+                parseSdf(elem, child_sdf);
+            }
         }
     }
 }
 
 void GazeboVsm::remove_plugins(sdf::ElementPtr elem) {
-    for (auto child = elem->GetFirstElement(); child; child = child->GetNextElement()) {
+    if (!elem) {
+        return;
+    }
+    for (auto child = elem->GetFirstElement(); child;) {
+        auto next = child->GetNextElement();
         if (child->GetName() == "plugin") {
             child->RemoveFromParent();
         } else {
             remove_plugins(child);
         }
+        child = next;
     }
 }
 
@@ -533,7 +650,7 @@ void GazeboVsm::getEntityCoords(std::vector<float>& coords, const physics::Entit
 }
 
 std::string GazeboVsm::envSubstitute(std::string str, bool required) const {
-    if (str.front() == '$') {
+    if (!str.empty() && str.front() == '$') {
         const char* env = std::getenv(str.c_str() + 1);
         if (required && (!env || !*env)) {
             throw std::runtime_error("VSM plugin: missig required enviornment variable " + str);
